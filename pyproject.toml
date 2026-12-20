@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audiocleaner"
+version = "0.1.0"
+description = "Remove background noise from YouTube videos or local media files"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "deepfilternet>=0.5.6",
+    "soundfile",
+    "torch",
+    "torchaudio",
+    "yt-dlp",
+]
+
+[project.scripts]
+clean = "audiocleaner.cli:main"
+
+[tool.setuptools]
+packages = ["audiocleaner"]

@@ -1,0 +1,9 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.DS_Store
+*.mp4
+*.wav
+*.mp3
+*.m4a
