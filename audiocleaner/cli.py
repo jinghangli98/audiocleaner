@@ -7,6 +7,7 @@ with DeepFilterNet, and writes the result back out with the original video.
 from __future__ import annotations
 
 import argparse
+import collections
 import re
 import shutil
 import subprocess
@@ -15,20 +16,84 @@ import tempfile
 import warnings
 from pathlib import Path
 
+from tqdm import tqdm
+
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}
 CHUNK_SECONDS = 30.0  # audio is denoised in pieces so long files don't exhaust memory
 OVERLAP_SECONDS = 0.5  # neighbouring pieces are crossfaded over this span
+BAR_FORMAT = "{l_bar}{bar}| {elapsed}<{remaining}"  # for bars that count media time, not bytes
 
 
 class CleanError(Exception):
     pass
 
 
-def run(cmd: list[str]) -> None:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if proc.returncode != 0:
-        tail = "\n".join(proc.stdout.strip().splitlines()[-15:])
-        raise CleanError(f"{cmd[0]} failed:\n{tail}")
+def progress_bar(desc: str, total: float | None, **kwargs) -> tqdm:
+    """A progress bar on stderr. When stderr is not a terminal (a pipe, a log
+    file) the bar is disabled and the stage is announced with a plain line."""
+    if not sys.stderr.isatty():
+        print(f"{desc} ...", file=sys.stderr)
+    return tqdm(total=total, desc=desc, file=sys.stderr, disable=None, dynamic_ncols=True, **kwargs)
+
+
+_CLOCK = r"(\d+):(\d\d):(\d\d(?:\.\d+)?)"
+_PROGRESS_LINE = re.compile(
+    r"(frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time(_us|_ms)?|dup_frames|drop_frames|speed|progress)="
+)
+
+
+def _clock_seconds(match: re.Match | None) -> float | None:
+    if match is None:
+        return None
+    hours, minutes, seconds = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def ffmpeg_duration(line: str) -> float | None:
+    """Seconds from an ffmpeg input header line such as `  Duration: 00:01:15.02, start: ...`."""
+    return _clock_seconds(re.match(r"\s*Duration: " + _CLOCK, line))
+
+
+def ffmpeg_out_time(line: str) -> float | None:
+    """Seconds from an ffmpeg `-progress` line such as `out_time=00:00:02.995021`."""
+    return _clock_seconds(re.match(r"out_time=" + _CLOCK, line))
+
+
+def run_ffmpeg(cmd: list[str], desc: str, make_bar=progress_bar) -> None:
+    """Run an ffmpeg command, showing how far through the (first) input it has got."""
+    cmd = [cmd[0], "-nostdin", "-nostats", "-progress", "pipe:1", *cmd[1:]]
+    log: collections.deque[str] = collections.deque(maxlen=15)
+    total = None
+    bar = None
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as proc:
+        try:
+            for line in proc.stdout:
+                if total is None:
+                    total = ffmpeg_duration(line)
+                if not _PROGRESS_LINE.match(line):
+                    log.append(line.rstrip())
+                    continue
+                seconds = ffmpeg_out_time(line)
+                if seconds is None:
+                    continue
+                if bar is None:
+                    bar = make_bar(desc, total, bar_format=BAR_FORMAT)
+                bar.n = min(seconds, total) if total else seconds
+                bar.refresh()
+            if proc.wait() != 0:
+                raise CleanError(f"{cmd[0]} failed:\n" + "\n".join(log))
+            if bar is None:  # finished before ffmpeg reported any progress
+                bar = make_bar(desc, total, bar_format=BAR_FORMAT)
+            if total:
+                bar.n = total
+                bar.refresh()
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            if bar is not None:
+                bar.close()
 
 
 def need(tool: str) -> str:
@@ -42,21 +107,91 @@ def is_url(text: str) -> bool:
     return re.match(r"^https?://", text) is not None
 
 
+def _stream_label(info: dict) -> str:
+    has_video = info.get("vcodec") not in (None, "none")
+    has_audio = info.get("acodec") not in (None, "none")
+    if has_video and not has_audio:
+        return "Downloading video"
+    if has_audio and not has_video:
+        return "Downloading audio"
+    return "Downloading"
+
+
+class DownloadProgress:
+    """yt-dlp progress hook. YouTube serves video and audio as separate files,
+    each with its own size, so every downloaded file gets its own bar."""
+
+    def __init__(self, make_bar=progress_bar):
+        self._make_bar = make_bar
+        self._bar = None
+        self._file = None
+
+    def __call__(self, event: dict) -> None:
+        status = event.get("status")
+        if status not in ("downloading", "finished"):
+            return
+        done = event.get("downloaded_bytes") or 0
+        total = event.get("total_bytes") or event.get("total_bytes_estimate")
+        if status == "finished":
+            total = done = total or done
+
+        if event.get("filename") != self._file:
+            self.close()
+            self._file = event.get("filename")
+            self._bar = self._make_bar(_stream_label(event.get("info_dict") or {}), total,
+                                       unit="B", unit_scale=True, unit_divisor=1024)
+        if self._bar is None:  # a late event for a file that already finished
+            return
+        self._bar.total = total
+        self._bar.n = done
+        self._bar.refresh()
+        if status == "finished":
+            self.close()
+
+    def close(self) -> None:
+        if self._bar is not None:
+            self._bar.close()
+            self._bar = None
+
+
+class _SilentLogger:
+    """Keeps yt-dlp's own output off the terminal; failures still raise."""
+
+    def debug(self, msg: str) -> None: ...
+    def warning(self, msg: str) -> None: ...
+    def error(self, msg: str) -> None: ...
+
+
+def ytdlp_error_text(text: str) -> str:
+    """A yt-dlp error message without its terminal colours or `ERROR:` prefix."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text).removeprefix("ERROR: ")
+
+
 def download(url: str, workdir: Path, audio_only: bool) -> Path:
     """Fetch the URL with yt-dlp and return the downloaded file."""
-    ytdlp = shutil.which("yt-dlp")
-    cmd = [ytdlp] if ytdlp else [sys.executable, "-m", "yt_dlp"]
+    import yt_dlp
+
+    progress = DownloadProgress()
+    opts = {
+        "noplaylist": True,
+        "outtmpl": str(workdir / "source.%(ext)s"),
+        "noprogress": True,
+        "logger": _SilentLogger(),
+        "progress_hooks": [progress],
+    }
     if audio_only:
-        cmd += ["-f", "ba/b"]
+        opts["format"] = "ba/b"
     else:
-        cmd += [
-            # prefer H.264 so the result plays everywhere (QuickTime, phones, editors)
-            "-f", "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-            "--merge-output-format", "mp4",
-        ]
-    cmd += ["--no-playlist", "--no-progress", "-o", str(workdir / "source.%(ext)s"), url]
-    print("Downloading ...", file=sys.stderr)
-    run(cmd)
+        # prefer H.264 so the result plays everywhere (QuickTime, phones, editors)
+        opts["format"] = "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+        opts["merge_output_format"] = "mp4"
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except yt_dlp.utils.DownloadError as err:
+        raise CleanError(f"download failed: {ytdlp_error_text(str(err))}") from None
+    finally:
+        progress.close()
     files = [p for p in workdir.glob("source.*") if p.suffix != ".part"]
     if not files:
         raise CleanError("yt-dlp finished but produced no file")
@@ -101,7 +236,8 @@ def denoise(src_wav: Path, dst_wav: Path, model_name: str) -> None:
         fade = np.linspace(0.0, 1.0, overlap, dtype=np.float32)[:, None]
         tail = None
 
-        with sf.SoundFile(str(dst_wav), "w", samplerate=sr, channels=channels, subtype="PCM_16") as fout:
+        with sf.SoundFile(str(dst_wav), "w", samplerate=sr, channels=channels, subtype="PCM_16") as fout, \
+                progress_bar("Denoising", total / sr, bar_format=BAR_FORMAT) as bar:
             for i, (start, end) in enumerate(spans):
                 fin.seek(start)
                 block = fin.read(end - start, dtype="float32", always_2d=True)
@@ -118,8 +254,8 @@ def denoise(src_wav: Path, dst_wav: Path, model_name: str) -> None:
                 else:
                     fout.write(out)
 
-                print(f"\rDenoising ... {100 * end // total:3d}%", end="", file=sys.stderr)
-    print(file=sys.stderr)
+                bar.n = end / sr
+                bar.refresh()
 
 
 def clean(source: str, output: Path, model_name: str) -> None:
@@ -136,22 +272,21 @@ def clean(source: str, output: Path, model_name: str) -> None:
             if not media.is_file():
                 raise CleanError(f"input file not found: {media}")
 
-        print("Extracting audio ...", file=sys.stderr)
         noisy = workdir / "noisy.wav"
-        run([ffmpeg, "-y", "-i", str(media), "-vn", "-map", "0:a:0", "-ar", "48000",
-             "-c:a", "pcm_s16le", str(noisy)])
+        run_ffmpeg([ffmpeg, "-y", "-i", str(media), "-vn", "-map", "0:a:0", "-ar", "48000",
+                    "-c:a", "pcm_s16le", str(noisy)], "Extracting audio")
 
         cleaned = workdir / "cleaned.wav"
         denoise(noisy, cleaned, model_name)
 
-        print(f"Writing {output} ...", file=sys.stderr)
+        writing = f"Writing {output.name}"
         if audio_only:
-            run([ffmpeg, "-y", "-i", str(cleaned), str(output)])
+            run_ffmpeg([ffmpeg, "-y", "-i", str(cleaned), str(output)], writing)
         else:
             acodec = "libopus" if output.suffix.lower() == ".webm" else "aac"
-            run([ffmpeg, "-y", "-i", str(media), "-i", str(cleaned),
-                 "-map", "0:v:0?", "-map", "1:a:0", "-c:v", "copy",
-                 "-c:a", acodec, "-b:a", "192k", "-shortest", str(output)])
+            run_ffmpeg([ffmpeg, "-y", "-i", str(media), "-i", str(cleaned),
+                        "-map", "0:v:0?", "-map", "1:a:0", "-c:v", "copy",
+                        "-c:a", acodec, "-b:a", "192k", "-shortest", str(output)], writing)
     print(f"Done: {output}", file=sys.stderr)
 
 
