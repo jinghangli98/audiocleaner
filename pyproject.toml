@@ -7,12 +7,15 @@ name = "audiocleaner"
 version = "0.1.0"
 description = "Remove background noise from YouTube videos or local media files"
 readme = "README.md"
-requires-python = ">=3.9"
+# deepfilternet 0.5.6 (the last release) only ships wheels for CPython 3.8-3.11;
+# on newer Pythons pip falls back to a source build that needs Rust and numpy<2.
+requires-python = ">=3.9,<3.12"
 dependencies = [
     "deepfilternet>=0.5.6",
     "soundfile",
-    "torch",
-    "torchaudio",
+    # deepfilternet imports torchaudio.backend, which was removed in torchaudio 2.9
+    "torch<2.9",
+    "torchaudio<2.9",
     "yt-dlp",
 ]
 

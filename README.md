@@ -5,9 +5,15 @@ Remove background noise from a YouTube video (or any local audio/video file) wit
 
 ## Install
 
-Requires `ffmpeg` on your PATH (`brew install ffmpeg`).
+Requires `ffmpeg` on your PATH (`brew install ffmpeg` / `sudo apt install ffmpeg`).
+
+DeepFilterNet only publishes prebuilt wheels for Python 3.8–3.11, so install into
+a Python 3.11 environment (on 3.12+ pip tries to compile it from source and fails
+asking for Rust):
 
 ```bash
+conda create -n audiocleaner python=3.11 -y
+conda activate audiocleaner
 pip install -e .
 ```
 
